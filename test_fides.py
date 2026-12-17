@@ -14,7 +14,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import yara
 
-from run import _is_binary_file, _should_skip_file, download_file, redact, scan_line
+import argparse
+
+from run import _is_binary_file, _should_skip_file, download_file, iter_files, load_rules
+from run import apply_allowlist, redact, scan_line
 
 RULES_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "rules", "Leaked Secrets (SECRETS).yar"
@@ -131,10 +134,19 @@ class TestAllowlistReporting(unittest.TestCase):
         self.assertTrue(all("$known_public_azurite" in f["ignored_by"] for f in findings))
 
     def test_allowlist_hit_alone_reports_nothing(self):
-        # SECRETS00 claims this line, but no detection rule fired on it - there
-        # is nothing to excuse, so there is nothing worth saying
-        line = 'SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"'
-        self.assertEqual([], self.scan(line))
+        # An allowlist entry with no detection beside it has nothing to
+        # excuse, so there is nothing worth saying. Every published example
+        # value is random enough to trip the entropy rule, so no real line
+        # is matched by SECRETS00 alone: test the rule directly.
+        allowlist_only = [{"rule": "SECRETS00", "pattern": "$x", "severity": "ignored"}]
+        self.assertEqual([], apply_allowlist(allowlist_only))
+
+    def test_example_secret_is_only_ever_ignored(self):
+        # The entropy rule fires on AWS's example secret; the allowlist must
+        # excuse it rather than let it through as a warning
+        findings = self.scan('SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"')
+        self.assertTrue(findings)
+        self.assertTrue(all(f["severity"] == "ignored" for f in findings))
 
 
 class TestPrefixlessCloudTokens(unittest.TestCase):
@@ -228,6 +240,84 @@ class TestRedaction(unittest.TestCase):
         rules = yara.compile(RULES_FILE)
         for finding in scan_line(rules, "sample.py", 1, f'KEY = "{FAKE_AWS_KEY}"'):
             self.assertNotIn(FAKE_AWS_KEY, repr(finding))
+
+
+class TestFileWalk(unittest.TestCase):
+    """The walk must see dotfiles, prune skipped directories and not follow links."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = self.tmp.name
+        for path in [
+            ".env",
+            ".aws/credentials",
+            ".github/workflows/ci.yaml",
+            "src/app.py",
+            ".git/config",
+            "node_modules/pkg/index.js",
+        ]:
+            full = os.path.join(root, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write("x\n")
+        self.outside = tempfile.TemporaryDirectory()
+        with open(os.path.join(self.outside.name, "secret.txt"), "w", encoding="utf-8") as f:
+            f.write("x\n")
+        os.symlink(self.outside.name, os.path.join(root, "linked_dir"))
+        os.symlink(os.path.join(self.outside.name, "secret.txt"), os.path.join(root, "linked.txt"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.outside.cleanup()
+
+    def test_walk(self):
+        found = {p.replace(os.sep, "/") for p in iter_files(self.tmp.name)}
+        self.assertEqual(
+            {".env", ".aws/credentials", ".github/workflows/ci.yaml", "src/app.py"}, found
+        )
+
+
+class TestContextRedaction(unittest.TestCase):
+    """No finding's context may carry another secret from the same line."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = yara.compile(RULES_FILE)
+
+    def test_every_secret_on_the_line_is_masked(self):
+        line = f"x = '{FAKE_AWS_KEY}'; y = '{FAKE_GITHUB_PAT}'\n"
+        findings = scan_line(self.rules, "app.py", 1, line)
+        self.assertGreaterEqual(len(findings), 2)
+        for finding in findings:
+            self.assertNotIn(FAKE_AWS_KEY, finding["context"])
+            self.assertNotIn(FAKE_GITHUB_PAT, finding["context"])
+            self.assertIn("x = '", finding["context"])
+
+    def test_non_ascii_line(self):
+        line = f"clé = '{FAKE_AWS_KEY}' # é\n"
+        findings = scan_line(self.rules, "app.py", 1, line)
+        self.assertTrue(findings)
+        for finding in findings:
+            self.assertNotIn(FAKE_AWS_KEY, finding["context"])
+            self.assertTrue(finding["context"].startswith("clé = '"))
+
+
+class TestLoadRules(unittest.TestCase):
+    def _args(self, rules_file=None, rules_url=None):
+        return argparse.Namespace(
+            rules_file=rules_file, rules_url=rules_url, timeout=1, verbose=False
+        )
+
+    def test_missing_rules_file_is_an_error(self):
+        with patch("run.download_file") as download, patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                load_rules(self._args(rules_file="no-such-rules.yar"))
+        download.assert_not_called()
+
+    def test_default_is_the_bundled_rules(self):
+        with patch("run.download_file") as download:
+            self.assertIsNotNone(load_rules(self._args()))
+        download.assert_not_called()
 
 
 if __name__ == "__main__":

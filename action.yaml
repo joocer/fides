@@ -36,14 +36,11 @@ runs:
       with:
         path: subject
 
-    - name: Check out Fides code
-      uses: actions/checkout@v7
-      with:
-        repository: joocer/fides
-        path: fides
-
+    # The action's own files are already on the runner at
+    # GITHUB_ACTION_PATH, at the version the caller pinned. Checking out
+    # joocer/fides here would run main whatever version was asked for.
     - name: Install Fides Requirements
-      run: pip install -r fides/requirements.txt
+      run: pip install -r "$GITHUB_ACTION_PATH/requirements.txt"
       shell: bash
 
     - name: Run Fides
@@ -65,7 +62,10 @@ runs:
           FIDES_ARGS+=(--json "$REPORT")
         fi
         cd subject
-        python ../fides/run.py "${FIDES_ARGS[@]}"
+        # The rules shipped with this version of the action, not main's.
+        python "$GITHUB_ACTION_PATH/run.py" \
+          --rules-file "$GITHUB_ACTION_PATH/rules/Leaked Secrets (SECRETS).yar" \
+          "${FIDES_ARGS[@]}"
       shell: bash
       env:
         FIDES_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}

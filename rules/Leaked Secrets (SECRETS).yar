@@ -73,13 +73,28 @@ rule SECRETS01 : HIGH_ENTROPY_STRING
     meta:
         author = "Joocer"
         description = "Token Appears to be a Random String"
-        timestamp = "2020-10-27"
-        version = "0.01"
+        timestamp = "2026-12-17"
+        version = "0.02"
         importance = "medium"
+
+    /*
+        Entropy is measured in bits per character, and a string of n
+        characters can score at most log2(n). The previous condition, > 6
+        over at most 64 characters, could therefore never be true, and the
+        rule never fired.
+
+        4.5 bits needs at least 23 distinct characters, so it passes random
+        base64-style tokens and turns away hex digests (at most 4 bits),
+        UUIDs and ordinary identifiers.
+
+        The leading \b stops YARA reporting a match at every offset inside
+        one token, and the loop tests each token on its own rather than only
+        the first on the line.
+    */
     strings:
-        $token = /[A-Z0-9\=\_\-]{8,64}/ nocase
+        $token = /\b[A-Za-z0-9+\/=_\-]{20,64}/
     condition:
-        math.entropy(@token, !token) > 6
+        for any i in (1..#token) : (math.entropy(@token[i], !token[i]) >= 4.5)
 }
 
 rule SECRETS02 : SECRETS
