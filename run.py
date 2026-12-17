@@ -1,5 +1,4 @@
 import argparse
-import glob
 import json
 import os
 import sys
@@ -18,6 +17,36 @@ import yara
 RULE_URL: str = (
     "https://raw.githubusercontent.com/joocer/fides/main/rules/" "Leaked%20Secrets%20(SECRETS).yar"
 )
+
+# The ruleset that ships beside this script. Used unless a rules file or URL
+# is named, so a given copy of the scanner always runs the rules it shipped
+# with rather than whatever is on main today.
+BUNDLED_RULES: str = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "rules", "Leaked Secrets (SECRETS).yar"
+)
+
+# Directories never descended into. Matched against each directory name.
+SKIP_DIRECTORIES = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+    ".coverage",
+    "dist",
+    "build",
+    ".tox",
+    ".venv",
+    "venv",
+    "site-packages",
+    # Vendored third-party source. Upstream projects ship test
+    # certificates and credential-shaped fixtures that are not the
+    # scanned repository's secrets to rotate.
+    "third_party",
+    "third-party",
+    "vendor",
+    "vendored",
+    "external",
+}
 
 # Findings at these importance levels are reported but do not fail the scan.
 WARN_IMPORTANCES = {"low", "medium", "info"}
@@ -78,28 +107,6 @@ def _should_skip_file(file_path: str) -> bool:
         ".wav",
     }
 
-    skip_dirs = {
-        ".git",
-        "__pycache__",
-        "node_modules",
-        ".pytest_cache",
-        ".coverage",
-        "dist",
-        "build",
-        ".tox",
-        ".venv",
-        "venv",
-        "site-packages",
-        # Vendored third-party source. Upstream projects ship test
-        # certificates and credential-shaped fixtures that are not the
-        # scanned repository's secrets to rotate.
-        "third_party",
-        "third-party",
-        "vendor",
-        "vendored",
-        "external",
-    }
-
     # Check extension
     _, ext = os.path.splitext(file_path.lower())
     if ext in skip_extensions:
@@ -107,10 +114,29 @@ def _should_skip_file(file_path: str) -> bool:
 
     # Check if file is in skip directories
     path_parts = file_path.split(os.sep)
-    if any(part in skip_dirs for part in path_parts):
+    if any(part in SKIP_DIRECTORIES for part in path_parts):
         return True
 
     return False
+
+
+def iter_files(root: str) -> Iterator[str]:
+    """
+    Yield the path, relative to `root`, of every regular file under it.
+
+    Dotfiles and dot-directories are included: `.env`, `.aws/credentials`
+    and `.npmrc` are where secrets are most often left. Directories in
+    SKIP_DIRECTORIES are not descended into. Symbolic links are not
+    followed, whether to a file or a directory, so a scan cannot leave the
+    tree it was pointed at or loop on a cycle.
+    """
+    for directory, subdirectories, files in os.walk(root, followlinks=False):
+        subdirectories[:] = sorted(d for d in subdirectories if d not in SKIP_DIRECTORIES)
+        for name in sorted(files):
+            full_path = os.path.join(directory, name)
+            if os.path.islink(full_path) or not os.path.isfile(full_path):
+                continue
+            yield os.path.relpath(full_path, root)
 
 
 def download_file(url: str, timeout: int = 30) -> Optional[str]:
@@ -150,10 +176,10 @@ def redact(value: str) -> str:
     return f"{value[:keep]}{'*' * stars}{value[-keep:]}"
 
 
-def iter_string_matches(match: Any) -> Iterator[Tuple[str, int, str]]:
+def iter_string_matches(match: Any) -> Iterator[Tuple[str, int, bytes]]:
     """
-    Yield (pattern identifier, offset, matched text) for every string that
-    triggered a rule.
+    Yield (pattern identifier, byte offset, matched bytes) for every string
+    that triggered a rule.
 
     yara-python changed this API at 4.3: `match.strings` used to be a list of
     (offset, identifier, data) tuples and is now a list of StringMatch objects
@@ -164,16 +190,40 @@ def iter_string_matches(match: Any) -> Iterator[Tuple[str, int, str]]:
         identifier = getattr(string_match, "identifier", None)
         if identifier is None:
             offset, identifier, data = string_match
-            yield identifier, offset, _as_text(data)
+            yield identifier, offset, _as_bytes(data)
             continue
         for instance in string_match.instances:
-            yield identifier, instance.offset, _as_text(instance.matched_data)
+            yield identifier, instance.offset, _as_bytes(instance.matched_data)
 
 
-def _as_text(data: Any) -> str:
+def _as_bytes(data: Any) -> bytes:
     if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return str(data)
+        return data
+    return str(data).encode("utf-8")
+
+
+def redact_line(line: bytes, spans: List[Tuple[int, int]]) -> str:
+    """
+    Return the line with every matched span redacted.
+
+    Every match on the line is masked, not just the one a finding is about:
+    a line holding two secrets must not print the second one in full in the
+    first one's context. Overlapping spans are merged and masked as one.
+    """
+    merged: List[List[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+
+    out, cursor = [], 0
+    for start, end in merged:
+        out.append(line[cursor:start].decode("utf-8", errors="replace"))
+        out.append(redact(line[start:end].decode("utf-8", errors="replace")))
+        cursor = end
+    out.append(line[cursor:].decode("utf-8", errors="replace"))
+    return "".join(out)
 
 
 def severity_of(importance: str) -> str:
@@ -203,28 +253,45 @@ def scan_line(
     indent = len(raw_line) - len(raw_line.lstrip())
     seen = set()
 
-    for match in rules.match(data=stripped):
+    data = stripped.encode("utf-8")
+    matches = rules.match(data=data)
+    if not matches:
+        return []
+
+    # One context for the whole line, with every match any rule made on it
+    # masked. Offsets are into the UTF-8 bytes YARA scanned.
+    context = redact_line(
+        data,
+        [
+            (offset, offset + len(value))
+            for match in matches
+            for _, offset, value in iter_string_matches(match)
+        ],
+    )[:200]
+
+    for match in matches:
         meta = match.meta
         description = meta.get("description", match.rule)
         importance = str(meta.get("importance", "high")).lower()
         reported = 0
 
-        for identifier, offset, value in iter_string_matches(match):
+        for identifier, offset, raw_value in iter_string_matches(match):
             key = (match.rule, identifier, offset)
             if key in seen:
                 continue
             seen.add(key)
             reported += 1
+            value = raw_value.decode("utf-8", errors="replace")
             redacted = redact(value)
             findings.append(
                 {
                     "file": file_name,
                     "line": line_number,
                     "column": indent + offset + 1,
-                    # The surrounding code, with the secret itself removed, so
-                    # verbose output shows what the line is doing without
-                    # copying the credential into the log.
-                    "context": stripped.replace(value, redacted)[:200],
+                    # The surrounding code with every match on the line
+                    # masked, so verbose output shows what the line is doing
+                    # without copying any credential into the log.
+                    "context": context,
                     "rule": match.rule,
                     "tags": list(match.tags),
                     "pattern": identifier,
@@ -397,9 +464,15 @@ Examples:
 
     parser.add_argument("--path", default=".", help="Path to scan (default: current directory)")
 
-    parser.add_argument("--rules-url", default=RULE_URL, help="URL to download YARA rules from")
+    parser.add_argument(
+        "--rules-file",
+        help="Local YARA rules file (default: the rules shipped with this copy of Fides)",
+    )
 
-    parser.add_argument("--rules-file", help="Local YARA rules file (overrides --rules-url)")
+    parser.add_argument(
+        "--rules-url",
+        help="Download YARA rules from this URL instead, such as " + RULE_URL.replace("%", "%%"),
+    )
 
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output")
 
@@ -421,17 +494,36 @@ Examples:
 
 
 def load_rules(args: argparse.Namespace) -> yara.Rules:
-    """Compile rules from a local file if given, otherwise from the rules URL."""
-    if args.rules_file and os.path.exists(args.rules_file):
-        try:
-            rules = yara.compile(args.rules_file)
-        except yara.Error as e:
-            print(f"Error loading rules file {args.rules_file}: {e}")
-            sys.exit(1)
-        if args.verbose:
-            print(f"Loaded rules from: {args.rules_file}")
-        return rules
+    """
+    Compile the rules: from --rules-file if given, else from --rules-url if
+    given, else the ruleset shipped beside this script.
 
+    A rules file that was named but cannot be found is an error. Falling back
+    to another ruleset would scan with rules nobody asked for.
+    """
+    if args.rules_file and args.rules_url:
+        print("Give --rules-file or --rules-url, not both")
+        sys.exit(1)
+
+    if args.rules_url:
+        return _download_rules(args)
+
+    rules_file = args.rules_file or BUNDLED_RULES
+    if not os.path.isfile(rules_file):
+        print(f"Rules file not found: {rules_file}")
+        sys.exit(1)
+    try:
+        rules = yara.compile(rules_file)
+    except yara.Error as e:
+        print(f"Error loading rules file {rules_file}: {e}")
+        sys.exit(1)
+    if args.verbose:
+        print(f"Loaded rules from: {rules_file}")
+    return rules
+
+
+def _download_rules(args: argparse.Namespace) -> yara.Rules:
+    """Download and compile the rules at --rules-url."""
     rule_content = download_file(args.rules_url, args.timeout)
     if rule_content is None:
         print(f"Failed to download rule file from: {args.rules_url}")
@@ -468,44 +560,36 @@ def main():
     files_scanned = 0
     files_skipped = 0
 
-    original_dir = os.getcwd()
-    try:
-        os.chdir(scan_path)
+    for file_name in iter_files(scan_path):
+        full_path = os.path.join(scan_path, file_name)
 
-        for file_name in glob.iglob("**", recursive=True):
-            if not os.path.isfile(file_name):
-                continue
+        # Skip binary files and common non-source files
+        if _should_skip_file(file_name) or _is_binary_file(full_path):
+            files_skipped += 1
+            continue
 
-            # Skip binary files and common non-source files
-            if _should_skip_file(file_name) or _is_binary_file(file_name):
-                files_skipped += 1
-                continue
+        files_scanned += 1
 
-            files_scanned += 1
-
-            try:
-                with open(file_name, "r", encoding="utf-8", errors="ignore") as contents:
-                    for line_counter, line in enumerate(contents, start=1):
-                        for finding in scan_line(rules, file_name, line_counter, line):
-                            findings.append(finding)
-                            # Warnings and allowlisted findings are counted in
-                            # the summary but only listed when asked for - they
-                            # are numerous and would drown the failures.
-                            if finding["severity"] != "error" and not args.verbose:
-                                continue
-                            print(format_finding(finding, args.verbose, use_color))
-                            # An allowlisted finding is not something to draw a
-                            # reviewer's eye to in the diff.
-                            if annotate and finding["severity"] != "ignored":
-                                emit_github_annotation(finding)
-            except (UnicodeDecodeError, PermissionError, OSError) as e:
-                files_skipped += 1
-                if args.verbose:
-                    print(f"Warning: Could not read file {file_name}: {e}")
-                continue
-
-    finally:
-        os.chdir(original_dir)
+        try:
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as contents:
+                for line_counter, line in enumerate(contents, start=1):
+                    for finding in scan_line(rules, file_name, line_counter, line):
+                        findings.append(finding)
+                        # Warnings and allowlisted findings are counted in
+                        # the summary but only listed when asked for - they
+                        # are numerous and would drown the failures.
+                        if finding["severity"] != "error" and not args.verbose:
+                            continue
+                        print(format_finding(finding, args.verbose, use_color))
+                        # An allowlisted finding is not something to draw a
+                        # reviewer's eye to in the diff.
+                        if annotate and finding["severity"] != "ignored":
+                            emit_github_annotation(finding)
+        except (UnicodeDecodeError, PermissionError, OSError) as e:
+            files_skipped += 1
+            if args.verbose:
+                print(f"Warning: Could not read file {file_name}: {e}")
+            continue
 
     write_summary(findings, files_scanned, files_skipped, use_color)
 

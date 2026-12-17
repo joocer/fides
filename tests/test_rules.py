@@ -46,6 +46,8 @@ B64 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
 
 # pattern identifier -> a line that must trigger it
 POSITIVE_SAMPLES = {
+    # --- SECRETS01 : entropy (advisory) ---------------------------------
+    "token": 'SESSION_SECRET = "' + _fill(ALNUM, 40) + '"',
     # --- SECRETS00 : allowlist ------------------------------------------
     # These are real, published, and owned by nobody. They are here so a
     # typo in an allowlist entry fails the build instead of quietly
@@ -158,7 +160,7 @@ POSITIVE_SAMPLES = {
 # detect secrets, so they are exempt from the positive-sample requirement.
 # $digest_64 is a subtraction, not a detection: it exists so a SHA-256 digest
 # on a `token = "..."` line does not read as a Hetzner Terraform token.
-NON_DETECTION_PATTERNS = {"token", "digest_64"}  # $token drives the entropy rule
+NON_DETECTION_PATTERNS = {"digest_64"}
 
 # Lines that must NOT trigger any non-advisory rule. These are drawn from
 # patterns that genuinely appear across the mabel-dev repositories.
@@ -289,6 +291,52 @@ class TestPositiveMatches(unittest.TestCase):
             if name not in matched:
                 failures.append(f"  ${name}: did not match its own sample")
         self.assertEqual([], failures, "Dead or mis-escaped patterns:\n" + "\n".join(failures))
+
+
+class TestEntropyRule(unittest.TestCase):
+    """
+    SECRETS01 once asked for more than 6 bits per character from at most 64
+    characters, which no string can have, so it never fired. Prove it fires
+    on random tokens and stays quiet on the long strings code is full of.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = compile_rules()
+
+    def _fires(self, line: str) -> bool:
+        return any(m.rule == "SECRETS01" for m in self.rules.match(data=line))
+
+    def test_fires_on_random_tokens(self):
+        for line in [
+            'SESSION_SECRET = "' + _fill(ALNUM, 40) + '"',
+            "key: " + _fill(B64, 32),
+            # the token is second on the line, so it is not the first match
+            "some_long_identifier_name = " + _fill(ALNUM, 30),
+        ]:
+            with self.subTest(line=line):
+                self.assertTrue(self._fires(line))
+
+    def test_quiet_on_digests_ids_and_names(self):
+        for line in [
+            'image_digest = "' + _fill(HEX, 64) + '"',
+            "uuid = 550e8400-e29b-41d4-a716-446655440000",
+            "def some_long_function_name_here(argument_number_one):",
+            'x = "' + "a" * 40 + '"',
+        ]:
+            with self.subTest(line=line):
+                self.assertFalse(self._fires(line))
+
+    def test_one_match_per_token(self):
+        line = "key: " + _fill(ALNUM, 40)
+        offsets = [
+            i.offset
+            for m in self.rules.match(data=line)
+            if m.rule == "SECRETS01"
+            for s in m.strings
+            for i in s.instances
+        ]
+        self.assertEqual([5], offsets)
 
 
 class TestNegativeMatches(unittest.TestCase):
