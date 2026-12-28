@@ -4,7 +4,7 @@
 # must say so in an annotation, in the summary and as saved=false.
 #
 # Adapted from Optyk CVE Gate's test/save.sh (mabel-dev/optyk-cve-gate). Set PYTHON to an interpreter with
-# yara-python installed if `python3` has none.
+# tyran installed if `python3` has none.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$here/.."

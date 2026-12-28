@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Rule-level tests for the Optyk Fides YARA ruleset.
+Rule-level tests for the Optyk Fides ruleset.
 
 Why this file exists
 --------------------
-A malformed YARA pattern does not raise -- it compiles cleanly and then
-silently never matches. Six of the original thirteen patterns in SECRETS02
+Tyran refuses a pattern it cannot run, but one that is valid and wrong
+compiles cleanly and then silently never matches. Six of the original thirteen patterns in SECRETS02
 were dead this way (a trailing `\\b` after a quote can never match, and
 Python-style escaping of `\\s` inside a character class turned "whitespace"
 into the literal letter `s`).
@@ -19,15 +19,14 @@ All credentials below are structurally valid but fabricated.
 
 import os
 import re
+import sys
 import unittest
 
-import yara
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-RULES_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "rules",
-    "Leaked Secrets (SECRETS).yar",
-)
+from run import BUNDLED_RULES  # noqa: E402
+from ruleset import Ruleset  # noqa: E402
+from ruleset import RulesError  # noqa: E402
 
 # Rules that fire on innocuous strings, excluded from negative assertions.
 ADVISORY_RULES: set = set()
@@ -152,12 +151,6 @@ POSITIVE_SAMPLES = {
     "mongodb_uri": "mongodb+srv://appuser:Kj8mNp2qRvXwTz@cluster0.mongodb.net/test",
 }
 
-# $placeholder* strings exist to subtract documentation examples, not to
-# detect secrets, so they are exempt from the positive-sample requirement.
-# $digest_64 is a subtraction, not a detection: it exists so a SHA-256 digest
-# on a `token = "..."` line does not read as a Hetzner Terraform token.
-NON_DETECTION_PATTERNS = {"digest_64"}
-
 # Lines that must NOT trigger any non-advisory rule. These are drawn from
 # patterns that genuinely appear across the mabel-dev repositories.
 NEGATIVE_SAMPLES = [
@@ -237,25 +230,20 @@ NEGATIVE_SAMPLES = [
 
 
 def compile_rules():
-    return yara.compile(RULES_FILE)
+    with open(BUNDLED_RULES, "r", encoding="utf-8") as f:
+        return Ruleset(f.read())
 
 
 def declared_pattern_names():
-    """Every $identifier declared in the ruleset."""
-    with open(RULES_FILE, "r", encoding="utf-8") as f:
-        source = f.read()
-    # strip comments so commented-out examples are not counted
-    source = re.sub(r"//[^\n]*", "", source)
-    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
-    return set(re.findall(r"^\s*\$(\w+)\s*=", source, re.M))
+    """Every pattern declared in the ruleset. Exclusions are not patterns."""
+    return {pattern.name for rule in compile_rules().rules for pattern in rule.patterns}
 
 
 class TestRuleCoverage(unittest.TestCase):
     """Guards against the silent-death failure mode."""
 
     def test_every_pattern_is_covered(self):
-        declared = declared_pattern_names() - NON_DETECTION_PATTERNS
-        declared = {n for n in declared if not n.startswith("placeholder")}
+        declared = declared_pattern_names()
         tested = set(POSITIVE_SAMPLES)
         missing = declared - tested
         self.assertEqual(
@@ -283,10 +271,7 @@ class TestPositiveMatches(unittest.TestCase):
     def test_patterns_fire(self):
         failures = []
         for name, sample in sorted(POSITIVE_SAMPLES.items()):
-            matched = set()
-            for match in self.rules.match(data=sample):
-                for s in match.strings:
-                    matched.add(s.identifier.lstrip("$"))
+            matched = {match.pattern for match in self.rules.match(sample.encode("utf-8"))}
             if name not in matched:
                 failures.append(f"  ${name}: did not match its own sample")
         self.assertEqual([], failures, "Dead or mis-escaped patterns:\n" + "\n".join(failures))
@@ -311,7 +296,7 @@ class TestNoEntropyRule(unittest.TestCase):
             "WORKLOAD_IDENTITY_PROVIDER: projects/762690895289/locations/global/workloadIdentityPools/github/providers/github",
         ]:
             with self.subTest(line=line[:40]):
-                self.assertEqual([], [m.rule for m in self.rules.match(data=line)])
+                self.assertEqual([], self.rules.match(line.encode("utf-8")))
 
 
 class TestRuleMetadata(unittest.TestCase):
@@ -322,22 +307,22 @@ class TestRuleMetadata(unittest.TestCase):
 
     def test_every_rule_names_its_provider_and_kind(self):
         problems = []
-        for rule in compile_rules():
+        for rule in compile_rules().rules:
             meta = rule.meta
             for field in ("description", "provider", "kind", "importance"):
                 if not meta.get(field):
-                    problems.append(f"{rule.identifier}: no {field}")
+                    problems.append(f"{rule.name}: no {field}")
             if meta.get("kind") not in ("secret", "identifier"):
-                problems.append(f"{rule.identifier}: kind {meta.get('kind')!r}")
+                problems.append(f"{rule.name}: kind {meta.get('kind')!r}")
             if not re.fullmatch(r"[a-z][a-z0-9_]*", str(meta.get("provider", ""))):
-                problems.append(f"{rule.identifier}: provider {meta.get('provider')!r}")
+                problems.append(f"{rule.name}: provider {meta.get('provider')!r}")
         self.assertEqual([], problems)
 
     def test_identifier_rules_are_named_for_it(self):
-        for rule in compile_rules():
-            with self.subTest(rule=rule.identifier):
+        for rule in compile_rules().rules:
+            with self.subTest(rule=rule.name):
                 is_id = rule.meta.get("kind") == "identifier"
-                self.assertEqual(is_id, rule.identifier.endswith("_KEY_ID"))
+                self.assertEqual(is_id, rule.name.endswith("_KEY_ID"))
 
 
 class TestNegativeMatches(unittest.TestCase):
@@ -350,12 +335,42 @@ class TestNegativeMatches(unittest.TestCase):
     def test_clean_lines_do_not_match(self):
         failures = []
         for sample in NEGATIVE_SAMPLES:
-            for match in self.rules.match(data=sample):
-                if match.rule in ADVISORY_RULES:
+            for match in self.rules.match(sample.encode("utf-8")):
+                if match.rule.name in ADVISORY_RULES:
                     continue
-                ids = ", ".join(sorted({s.identifier for s in match.strings}))
-                failures.append(f"  {match.rule} ({ids}) matched: {sample[:80]}")
+                failures.append(f"  {match.rule.name} ({match.pattern}) matched: {sample[:80]}")
         self.assertEqual([], failures, "False positives:\n" + "\n".join(failures))
+
+
+class TestRulesFormat(unittest.TestCase):
+    """A mistake in a rules file must stop the scan, never quietly disable a rule."""
+
+    def test_mistakes_are_named(self):
+        for source, message in [
+            ("rule OLD { }", "not a TOML rules file"),
+            ("", "no rules"),
+            ("[A]\nkind = 'secret'\n", "A: has no [A.patterns]"),
+            ("[A]\nimportanse = 'low'\npatterns.x = 'x'\n", "unknown field importanse"),
+            ("[A.patterns]\nx = '(?=a)'\n", "A.patterns.x: "),
+            ("[A.patterns]\nx = 'a*'\n", "matches the empty string"),
+            ("[A.patterns]\nx = { match = 'a', unless = ['b'] }\n", "no exclusion named 'b'"),
+            ("[A]\npatterns.x = 'a'\nexclusions.b = 'b'\n", "not used by any pattern: b"),
+        ]:
+            with self.subTest(source=source):
+                with self.assertRaises(RulesError) as raised:
+                    Ruleset(source)
+                self.assertIn(message, str(raised.exception))
+
+    def test_a_ruleset_too_big_for_one_program_still_sees_everything(self):
+        count = 800
+        source = "[A.patterns]\n" + "".join(
+            f"p{i} = '\\bkey{i}_[0-9a-f]{{200}}\\b'\n" for i in range(count)
+        )
+        rules = Ruleset(source)
+        self.assertGreater(len(rules._combined), 1, "this must exercise the split")
+        for i in (0, count // 2, count - 1):
+            line = f"key{i}_{_fill(HEX, 200)}".encode("utf-8")
+            self.assertEqual([(0, len(line))], rules.find_spans(line))
 
 
 if __name__ == "__main__":

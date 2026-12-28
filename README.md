@@ -4,12 +4,12 @@ _Find secrets committed to code, and whose they are_
 
 Optyk Fides is a secret-scanning tool designed to sift through code repositories to identify secrets that have been accidentally committed.
 
-Leveraging the powerful [YARA](https://yara.readthedocs.io/en/v4.1.1/index.html) language, a tool of choice among security professionals and malware analysts for building detection and classification tools.
+It is built on [Tyran](https://github.com/mabel-dev/tyran), the regex engine of [Opteryx](https://opteryx.app): RE2 syntax, matched over bytes in linear time, so no file can make a rule hang.
 
 ## Features
 
 - Scans recursively through all files in a repository
-- Utilizes YARA rules for high accuracy and customization
+- Rules are a plain TOML file you can read, change or replace
 - Can be easily integrated into CI/CD pipelines
 - Reports what matched, not just that something did - rule, pattern, position and a redacted preview
 - Annotates the offending lines in the GitHub UI when run as an Action
@@ -50,8 +50,32 @@ say whose credential it found. Each rule's meta gives its `provider` and its
   ties a finding to an account. These rules end in `_KEY_ID`.
 
 Fides matches each file once, then looks again at each line that had a hit, so
-a rule that subtracts something (a digest, a documentation placeholder) does so
+a rule that excludes something (a digest, a documentation placeholder) does so
 within the match it is about, never across the whole file.
+
+### Writing Your Own
+
+The rules are in [`rules/secrets.toml`](rules/secrets.toml), and the format is
+described at the top of it. To use others, give `--rules-file` or `--rules-url`:
+
+~~~toml
+[ACME_SECRET]
+description = "Acme API Key"
+provider = "acme"
+kind = "secret"
+importance = "high"
+
+[ACME_SECRET.patterns]
+acme_key = '''\bacme_[0-9a-f]{32}\b'''
+acme_assignment = { match = '''(?i)acme_token\s*=\s*"[^"]{8,64}"''', unless = ["placeholder"] }
+
+[ACME_SECRET.exclusions]
+placeholder = '''(?i)changeme'''
+~~~
+
+Patterns use [Tyran's syntax](https://github.com/mabel-dev/tyran/blob/main/docs/syntax.md).
+A mistake in a rules file stops the scan with an error naming the rule. YARA
+rules, which Fides used before, are not read.
 
 ## Whose Credential Is It?
 
@@ -193,19 +217,20 @@ The count always appears in the summary, even without `--verbose`:
   ignored        1 known public (KNOWN_PUBLIC ($known_public_aws_example_id))
 ~~~
 
-This matters because a YARA pattern that dies never raises - it just stops
+This matters because a pattern that is valid but wrong never raises - it just stops
 matching. Excluding these values inside a rule condition would make "we
 recognised AWS's example key" and "`$aws_access_key` is broken and matches
 nothing" produce identical output. Reporting the suppression keeps the two
 distinguishable. Ignored findings do not fail the build and are not annotated
 in the GitHub UI.
 
-To allowlist a value in your own copy, add a string named `$known_public_*` to
+To allowlist a value in your own copy, add a pattern named `known_public_*` to
 `KNOWN_PUBLIC`.
 
 ## Installation
 
-Optyk Fides runs as a GitHub Action. See the example below to add it to a workflow.
+Optyk Fides runs as a GitHub Action, on Linux or Apple silicon runners. To run it yourself you need
+Python 3.11 or later, on Linux or an Apple silicon Mac: Tyran has no Windows or Intel Mac build. See the example below to add it to a workflow.
 
 ## Example GitHub Action Configuration
 

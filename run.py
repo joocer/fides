@@ -13,20 +13,18 @@ from typing import Tuple
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-import yara
-
 import identifiers
 import report as reporting
+from ruleset import Ruleset
+from ruleset import RulesError
 
-RULE_URL: str = (
-    "https://raw.githubusercontent.com/joocer/fides/main/rules/" "Leaked%20Secrets%20(SECRETS).yar"
-)
+RULE_URL: str = "https://raw.githubusercontent.com/mabel-dev/optyk-fides/main/rules/secrets.toml"
 
 # The ruleset that ships beside this script. Used unless a rules file or URL
 # is named, so a given copy of the scanner always runs the rules it shipped
 # with rather than whatever is on main today.
 BUNDLED_RULES: str = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "rules", "Leaked Secrets (SECRETS).yar"
+    os.path.dirname(os.path.abspath(__file__)), "rules", "secrets.toml"
 )
 
 # Files larger than this are skipped: a secret is rarely in a 10 MB file, and
@@ -184,32 +182,6 @@ def redact(value: str) -> str:
     return f"{value[:keep]}{'*' * stars}{value[-keep:]}"
 
 
-def iter_string_matches(match: Any) -> Iterator[Tuple[str, int, bytes]]:
-    """
-    Yield (pattern identifier, byte offset, matched bytes) for every string
-    that triggered a rule.
-
-    yara-python changed this API at 4.3: `match.strings` used to be a list of
-    (offset, identifier, data) tuples and is now a list of StringMatch objects
-    each holding several instances. Both shapes are handled so the scanner is
-    not pinned to one yara-python release.
-    """
-    for string_match in match.strings:
-        identifier = getattr(string_match, "identifier", None)
-        if identifier is None:
-            offset, identifier, data = string_match
-            yield identifier, offset, _as_bytes(data)
-            continue
-        for instance in string_match.instances:
-            yield identifier, instance.offset, _as_bytes(instance.matched_data)
-
-
-def _as_bytes(data: Any) -> bytes:
-    if isinstance(data, bytes):
-        return data
-    return str(data).encode("utf-8")
-
-
 def redact_line(line: bytes, spans: List[Tuple[int, int]]) -> str:
     """
     Return the line with every matched span redacted.
@@ -244,7 +216,7 @@ def severity_of(importance: str) -> str:
 
 
 def scan_line(
-    rules: yara.Rules, file_name: str, line_number: int, raw_line: str
+    rules: Ruleset, file_name: str, line_number: int, raw_line: str
 ) -> List[Dict[str, Any]]:
     """
     Match one line and describe everything the rules found on it.
@@ -259,91 +231,56 @@ def scan_line(
 
     findings: List[Dict[str, Any]] = []
     indent = len(raw_line) - len(raw_line.lstrip())
-    seen = set()
 
     def column_of(offset: int) -> int:
-        # YARA's offsets count UTF-8 bytes; editors and GitHub count characters
+        # Tyran's offsets count UTF-8 bytes; editors and GitHub count characters
         return indent + len(data[:offset].decode("utf-8", errors="replace")) + 1
 
     data = stripped.encode("utf-8")
-    matches = rules.match(data=data)
+    matches = rules.match(data)
     if not matches:
         return []
 
     # One context for the whole line, with every match any rule made on it
-    # masked. Offsets are into the UTF-8 bytes YARA scanned.
+    # masked. Offsets are into the UTF-8 bytes Tyran scanned.
     # A rule with `mask = "line"` matches a marker in front of the secret,
     # such as a private key's BEGIN line, so everything after it is masked.
     context = redact_line(
         data,
         [
-            (offset, len(data) if match.meta.get("mask") == "line" else offset + len(value))
+            (match.start, len(data) if match.rule.meta.get("mask") == "line" else match.end)
             for match in matches
-            for _, offset, value in iter_string_matches(match)
         ],
     )[:200]
 
     for match in matches:
-        meta = match.meta
-        description = meta.get("description", match.rule)
-        importance = str(meta.get("importance", "high")).lower()
-        provider = meta.get("provider", "generic")
-        kind = meta.get("kind", "secret")
-        reported = 0
-
-        for identifier, offset, raw_value in iter_string_matches(match):
-            key = (match.rule, identifier, offset)
-            if key in seen:
-                continue
-            seen.add(key)
-            reported += 1
-            value = raw_value.decode("utf-8", errors="replace")
-            redacted = redact(value)
-            findings.append(
-                {
-                    "file": file_name,
-                    "line": line_number,
-                    "column": column_of(offset),
-                    # The surrounding code with every match on the line
-                    # masked, so verbose output shows what the line is doing
-                    # without copying any credential into the log.
-                    "context": context,
-                    "rule": match.rule,
-                    "provider": provider,
-                    "kind": kind,
-                    "pattern": identifier,
-                    "description": description,
-                    "importance": importance,
-                    "match": redacted,
-                    "match_length": len(value),
-                    "severity": severity_of(importance),
-                    "identifiers": [],
-                    "ignored_by": "",
-                }
-            )
-
-        if reported == 0:
-            # A rule can fire on a condition with no reportable string (for
-            # example an "all of" over anonymous patterns). Still report it.
-            findings.append(
-                {
-                    "file": file_name,
-                    "line": line_number,
-                    "column": indent + 1,
-                    "context": "",
-                    "rule": match.rule,
-                    "provider": provider,
-                    "kind": kind,
-                    "pattern": "-",
-                    "description": description,
-                    "importance": importance,
-                    "match": "",
-                    "match_length": 0,
-                    "severity": severity_of(importance),
-                    "identifiers": [],
-                    "ignored_by": "",
-                }
-            )
+        meta = match.rule.meta
+        importance = meta.get("importance", "high").lower()
+        value = data[match.start : match.end].decode("utf-8", errors="replace")
+        findings.append(
+            {
+                "file": file_name,
+                "line": line_number,
+                "column": column_of(match.start),
+                # The surrounding code with every match on the line
+                # masked, so verbose output shows what the line is doing
+                # without copying any credential into the log.
+                "context": context,
+                "rule": match.rule.name,
+                "provider": meta.get("provider", "generic"),
+                "kind": meta.get("kind", "secret"),
+                # The "$" is how reports have always named patterns, and
+                # finding ids are built from it.
+                "pattern": "$" + match.pattern,
+                "description": meta.get("description", match.rule.name),
+                "importance": importance,
+                "match": redact(value),
+                "match_length": len(value),
+                "severity": severity_of(importance),
+                "identifiers": [],
+                "ignored_by": "",
+            }
+        )
 
     return apply_allowlist(findings)
 
@@ -370,24 +307,24 @@ def apply_allowlist(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return suppressed
 
 
-def scan_file(rules: yara.Rules, file_name: str, data: bytes) -> List[Dict[str, Any]]:
+def scan_file(rules: Ruleset, file_name: str, data: bytes) -> List[Dict[str, Any]]:
     """
     Match a whole file, then describe each line that had a hit.
 
-    One YARA pass over the file finds which lines are worth a closer look;
-    each of those is then matched on its own by scan_line, which decides
-    what is reported. Rule conditions are written so the file-level pass
-    can only see more than the line-level one, never less (see the
-    ruleset's header), so nothing is lost by skipping the other lines.
+    One pass over the file, with every pattern at once, finds which lines are
+    worth a closer look; each of those is then matched on its own by
+    scan_line, which decides what is reported. The file-level pass applies no
+    exclusions, so it can only see more than the line-level one, never less,
+    and nothing is lost by skipping the other lines.
 
     Each finding then gets the identifiers that say whose credential it is,
     read from the match, the document it sits in and the lines around it.
     """
-    matches = rules.match(data=data)
-    if not matches:
+    spans = rules.find_spans(data)
+    if not spans:
         return []
 
-    # Byte offset at which each line starts, to place YARA's byte offsets.
+    # Byte offset at which each line starts, to place Tyran's byte offsets.
     starts = [0]
     position = data.find(b"\n")
     while position != -1:
@@ -395,21 +332,17 @@ def scan_file(rules: yara.Rules, file_name: str, data: bytes) -> List[Dict[str, 
         position = data.find(b"\n", position + 1)
     ends = starts[1:] + [len(data) + 1]
 
-    # Every line a match touches: a pattern may take in the newline before
-    # its line, as $hetzner_tf_token does to find the start of a line.
+    # Every line a match touches: `\s` in a pattern can cross a newline.
     candidates = sorted(
         {
             line
-            for match in matches
-            for _, offset, value in iter_string_matches(match)
+            for start, end in spans
             for line in range(
-                bisect.bisect_right(starts, offset) - 1,
-                bisect.bisect_right(starts, offset + max(len(value), 1) - 1),
+                bisect.bisect_right(starts, start) - 1,
+                bisect.bisect_right(starts, max(start, end - 1)),
             )
         }
     )
-    if not candidates:
-        return []
 
     lines = [
         data[start : end - 1].decode("utf-8", errors="replace").rstrip("\r")
@@ -569,12 +502,12 @@ Examples:
 
     parser.add_argument(
         "--rules-file",
-        help="Local YARA rules file (default: the rules shipped with this copy of Optyk Fides)",
+        help="Local TOML rules file (default: the rules shipped with this copy of Optyk Fides)",
     )
 
     parser.add_argument(
         "--rules-url",
-        help="Download YARA rules from this URL instead, such as " + RULE_URL.replace("%", "%%"),
+        help="Download TOML rules from this URL instead, such as " + RULE_URL.replace("%", "%%"),
     )
 
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output")
@@ -632,15 +565,15 @@ def read_rules_source(args: argparse.Namespace) -> Tuple[str, str]:
         sys.exit(1)
 
 
-def compile_rules(source: str, origin: str) -> yara.Rules:
+def compile_rules(source: str, origin: str) -> Ruleset:
     try:
-        return yara.compile(source=source)
-    except yara.Error as e:
-        print(f"Error compiling YARA rules from {origin}: {e}")
+        return Ruleset(source)
+    except RulesError as e:
+        print(f"Error in the rules from {origin}: {e}")
         sys.exit(1)
 
 
-def load_rules(args: argparse.Namespace) -> yara.Rules:
+def load_rules(args: argparse.Namespace) -> Ruleset:
     """Read and compile the rules (see read_rules_source)."""
     return compile_rules(*read_rules_source(args))
 

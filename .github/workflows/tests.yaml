@@ -26,7 +26,7 @@ jobs:
 
       - name: Run Rule Tests
         # tests/test_rules.py asserts every pattern in the ruleset matches a
-        # sample. A malformed YARA pattern compiles cleanly and then silently
+        # sample. A valid but wrong pattern compiles cleanly and then silently
         # never fires, so this is the only thing standing between a typo and
         # a rule that looks active but detects nothing.
         run: python -m unittest discover -s tests -v

@@ -96,7 +96,7 @@ runs:
         cd subject
         # The rules shipped with this version of the action, not main's.
         python "$GITHUB_ACTION_PATH/run.py" \
-          --rules-file "$GITHUB_ACTION_PATH/rules/Leaked Secrets (SECRETS).yar" \
+          --rules-file "$GITHUB_ACTION_PATH/rules/secrets.toml" \
           "${FIDES_ARGS[@]}"
       shell: bash
       env:

@@ -16,11 +16,10 @@ from unittest.mock import patch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import yara  # noqa: E402
-
 import report  # noqa: E402
 from run import BUNDLED_RULES  # noqa: E402
 from run import scan_file  # noqa: E402
+from ruleset import Ruleset  # noqa: E402
 
 ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -56,7 +55,8 @@ SERVICE_ACCOUNT_FILE = "\n".join(
 class ScanCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.rules = yara.compile(BUNDLED_RULES)
+        with open(BUNDLED_RULES, encoding="utf-8") as f:
+            cls.rules = Ruleset(f.read())
 
     def scan(self, text: str, name: str = "sample.txt"):
         return scan_file(self.rules, name, text.encode("utf-8"))
@@ -67,8 +67,8 @@ class ScanCase(unittest.TestCase):
 
 class TestWholeFile(ScanCase):
     """
-    Conditions with a "not" are written per match, so that matching a whole
-    file never sees less than matching each line would.
+    Exclusions apply per match, and the first look at a whole file never sees
+    less than matching each line would.
     """
 
     def test_digest_elsewhere_does_not_hide_terraform_token(self):
@@ -97,6 +97,18 @@ class TestWholeFile(ScanCase):
 
     def test_placeholder_only_is_quiet(self):
         self.assertEqual([], self.errors("url = 'postgres://user:password@localhost/db'\n"))
+
+    def test_placeholder_beside_a_real_connection_string_does_not_hide_it(self):
+        real = f"postgres://app:{FAKE_PASSWORD}@db.internal/app"
+        findings = self.errors(f"a = 'postgres://user:password@localhost/db'; b = '{real}'\n")
+        self.assertEqual([len("a = 'postgres://user:password@localhost/db'; b = '") + 1],
+                         [f["column"] for f in findings])
+
+    def test_match_across_lines_does_not_hide_the_next_line(self):
+        # `\s` lets the first pattern run over the newline and swallow the
+        # start of the second line in the whole-file pass
+        text = f"aws_secret_access_key =\n{FAKE_AWS_KEY}\n{_fill(ALNUM, 40)}\n"
+        self.assertEqual([2], [f["line"] for f in self.errors(text)])
 
     def test_line_and_column_count_characters(self):
         text = f"# é\r\nclé = '{FAKE_AWS_KEY}'\r\n"

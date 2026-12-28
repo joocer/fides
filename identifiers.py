@@ -184,7 +184,7 @@ def extract(pattern: str, value: str, lines: List[str], index: int, start: int) 
     """
     Everything that says whose credential a finding is.
 
-    pattern  the YARA string that matched, such as "$aws_access_key"
+    pattern  the pattern that matched, such as "$aws_access_key"
     value    the matched text. Used to read identifiers out of it, never
              returned.
     lines    the file, one entry per line

@@ -12,16 +12,17 @@ from unittest.mock import patch, mock_open
 # Add the parent directory to sys.path to import fides modules
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import yara
-
 import argparse
 
 from run import _is_binary_file, _should_skip_file, download_file, iter_files, load_rules
-from run import apply_allowlist, emit_github_annotation, redact, scan_line
+from run import BUNDLED_RULES, apply_allowlist, emit_github_annotation, redact, scan_line
+from ruleset import Ruleset
 
-RULES_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "rules", "Leaked Secrets (SECRETS).yar"
-)
+
+def bundled_rules():
+    with open(BUNDLED_RULES, encoding="utf-8") as f:
+        return Ruleset(f.read())
+
 
 # Assembled rather than written out. These are fabricated, but a literal that
 # looks like a live credential trips GitHub's push protection on the way in -
@@ -101,7 +102,7 @@ class TestAllowlistReporting(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.rules = yara.compile(RULES_FILE)
+        cls.rules = bundled_rules()
 
     def scan(self, line):
         return scan_line(self.rules, "sample.py", 1, line)
@@ -157,7 +158,7 @@ class TestPrefixlessCloudTokens(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.rules = yara.compile(RULES_FILE)
+        cls.rules = bundled_rules()
 
     def scan(self, line):
         return scan_line(self.rules, "sample.py", 1, line)
@@ -234,7 +235,7 @@ class TestRedaction(unittest.TestCase):
                 self.assertIn("*", redact(value))
 
     def test_findings_do_not_carry_the_raw_value(self):
-        rules = yara.compile(RULES_FILE)
+        rules = bundled_rules()
         for finding in scan_line(rules, "sample.py", 1, f'KEY = "{FAKE_AWS_KEY}"'):
             self.assertNotIn(FAKE_AWS_KEY, repr(finding))
 
@@ -279,7 +280,7 @@ class TestContextRedaction(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.rules = yara.compile(RULES_FILE)
+        cls.rules = bundled_rules()
 
     def test_every_secret_on_the_line_is_masked(self):
         line = f"x = '{FAKE_AWS_KEY}'; y = '{FAKE_GITHUB_PAT}'\n"
@@ -308,13 +309,23 @@ class TestLoadRules(unittest.TestCase):
     def test_missing_rules_file_is_an_error(self):
         with patch("run.download_file") as download, patch("builtins.print"):
             with self.assertRaises(SystemExit):
-                load_rules(self._args(rules_file="no-such-rules.yar"))
+                load_rules(self._args(rules_file="no-such-rules.toml"))
         download.assert_not_called()
 
     def test_default_is_the_bundled_rules(self):
         with patch("run.download_file") as download:
             self.assertIsNotNone(load_rules(self._args()))
         download.assert_not_called()
+
+    def test_unusable_rules_stop_the_scan(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yar", delete=False) as f:
+            f.write('rule OLD { strings: $a = "x" condition: $a }')
+        try:
+            with patch("builtins.print") as printed, self.assertRaises(SystemExit):
+                load_rules(self._args(rules_file=f.name))
+            self.assertIn("not a TOML rules file", printed.call_args[0][0])
+        finally:
+            os.unlink(f.name)
 
 
 class TestAnnotations(unittest.TestCase):
