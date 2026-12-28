@@ -4,9 +4,9 @@ What a finding says about whose credential it is.
 A secret on its own rarely says who it belongs to, but its structure and the
 code around it often do: an AWS access key id, the client_email of a service
 account key file, the host in a connection string, the bucket the next line
-reads from. Those identifiers are what would let a finding be matched to a
-cloud inventory to say "this key belongs to that account"; that matching is
-not built yet.
+reads from. Those identifiers are what let a finding be matched to a cloud
+inventory to say "this key belongs to that account". Fides doesn't do that
+itself: Optyk does, for Google service account keys, from the saved rows.
 
 Nothing here returns the secret. Every identifier is either something the
 credential carries in the clear by design (a key id, a username, a host) or a
